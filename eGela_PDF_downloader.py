@@ -1,12 +1,12 @@
 import os
-import bs4
 import csv
 import re
+import bs4
 import requests
 import sys
 import getpass
-from bs4 import BeautifulSoup
 import msvcrt
+from bs4 import BeautifulSoup
 
 def imprimir_info(metodo, uri, payload, respuesta):
     print(f"\n>>> SOLICITUD: {metodo} {uri}")
@@ -53,7 +53,7 @@ def descargar_fichero(url, ruta_carpeta, cabeceras):
     # Bucle para seguir redirecciones manualmente hasta el archivo final
     while True:
         # allow_redirects=False para controlar nosotros el flujo
-        res = requests.request(metodo, uri_actual, headers=cabeceras, allow_redirects=False, stream=True)
+        res = requests.request(metodo, uri_actual, headers=cabeceras, allow_redirects=False, stream=True, timeout=10)
 
         # Si hay un nuevo Set-Cookie en cualquier paso, lo actualizamos
         if 'Set-Cookie' in res.headers:
@@ -235,7 +235,12 @@ def main():
                 print(f" - Carpeta: {nombre_fichero}")
                 procesar_carpeta_recursivo(url_fichero, nombre_tema, cabeceras)
             elif "Tarea" in tipo_fichero:
-                csv_writer.writerow([nombre_fichero, '', url_fichero])
+                print(f" Almacenando Tarea: {nombre_fichero} en fichero csv")
+                res_aux = requests.request('GET', url_fichero, headers=cabeceras, allow_redirects=False)
+                soup_aux = bs4.BeautifulSoup(res_aux.text, 'html.parser')
+                fecha_entrega=soup_aux.find('div', class_='description-inner').find_all('div')[1].text.split('Cierre: ')[-1]
+                print(f"Fecha de entrega: {fecha_entrega}")
+                csv_writer.writerow([nombre_fichero, fecha_entrega, url_fichero])
 
 if __name__ == "__main__":
     main()
