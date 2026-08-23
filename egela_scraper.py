@@ -27,15 +27,28 @@ class EgelaScraper:
     BASE_URL = "https://egela.ehu.eus/"
     PROFILE_URL = BASE_URL + "user/profile.php"
 
-    def __init__(self):
+    def __init__(self, debug=False):
         self.headers = {'Host': 'egela.ehu.eus'}
         self.logged_in = False
         self.display_name = None
         self._profile_soup = None
+        self.debug = debug  # si es True, imprime cada petición/respuesta por consola
 
     # ------------------------------------------------------------------ #
     # Utilidades internas de red
     # ------------------------------------------------------------------ #
+    def _log(self, metodo, uri, payload, respuesta):
+        if not self.debug:
+            return
+        print(f"\n>>> SOLICITUD: {metodo} {uri}")
+        if payload:
+            print(f"CONTENIDO: {payload}")
+        print(f"<<< RESPUESTA: {respuesta.status_code} {respuesta.reason}")
+        if 'Location' in respuesta.headers:
+            print(f"Location: {respuesta.headers['Location']}")
+        if 'Set-Cookie' in respuesta.headers:
+            print(f"Set-Cookie: {respuesta.headers['Set-Cookie']}")
+
     def _update_cookie(self, response):
         set_cookie = response.headers.get('Set-Cookie')
         if set_cookie:
@@ -46,11 +59,13 @@ class EgelaScraper:
     def _get(self, url, **kwargs):
         res = requests.get(url, headers=self.headers, allow_redirects=False, **kwargs)
         self._update_cookie(res)
+        self._log('GET', url, None, res)
         return res
 
     def _post(self, url, data, **kwargs):
         res = requests.post(url, headers=self.headers, data=data, allow_redirects=False, **kwargs)
         self._update_cookie(res)
+        self._log('POST', url, data, res)
         return res
 
     # ------------------------------------------------------------------ #
@@ -79,26 +94,30 @@ class EgelaScraper:
             'username': usuario,
             'password': password,
         }
-        res3 = self._post(uri_login, payload)
 
-        # Moodle: si el login falla, vuelve a mostrar el formulario con 200 OK.
-        # Si tiene éxito, redirige (302/303) fuera de login/index.php.
-        if res3.status_code == 200:
-            soup_err = BeautifulSoup(res3.text, 'html.parser')
-            err = soup_err.find(id='loginerrormessage') or soup_err.find(class_='loginerrors')
+        # Igual que en el script original: hacemos el POST y NO intentamos
+        # deducir el éxito/fracaso a partir de su status_code o su Location,
+        # porque esa señal no es fiable en todas las instancias de Moodle.
+        # (self._post ya actualiza la cookie de sesión si cambia)
+        self._post(uri_login, payload)
+
+        # La comprobación real de éxito, como en el original, se hace
+        # accediendo al perfil: si las credenciales fallaron, Moodle nos
+        # redirige de vuelta al login (no nos da un 200 con el perfil).
+        res4 = self._get(self.PROFILE_URL)
+
+        if res4.status_code != 200:
+            raise LoginError("Usuario o contraseña incorrectos.")
+
+        soup4 = BeautifulSoup(res4.text, 'html.parser')
+
+        # Si en la página que se supone que es el perfil seguimos viendo
+        # un campo de contraseña, es que nos han vuelto a mostrar el login.
+        if soup4.find('input', attrs={'name': 'password'}):
+            err = soup4.find(id='loginerrormessage') or soup4.find(class_='loginerrors')
             msg = err.get_text(strip=True) if err else "Usuario o contraseña incorrectos."
             raise LoginError(msg)
 
-        location = res3.headers.get('Location', '')
-        if 'login/index.php' in location:
-            raise LoginError("Usuario o contraseña incorrectos.")
-
-        # Confirmamos accediendo al perfil
-        res4 = self._get(self.PROFILE_URL)
-        if res4.status_code != 200:
-            raise LoginError("No se ha podido verificar la sesión tras el login.")
-
-        soup4 = BeautifulSoup(res4.text, 'html.parser')
         titulo = soup4.find('h1')
         self.display_name = titulo.get_text(strip=True) if titulo else usuario
         self._profile_soup = soup4
