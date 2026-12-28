@@ -19,6 +19,7 @@ Flujo de pantallas:
 import os
 import queue
 import threading
+import time
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 
@@ -89,7 +90,7 @@ class App(tk.Tk):
             self.frames[CoursesFrame].set_status(msg[1])
 
         elif kind == 'tree_ready':
-            self.frames[TreeFrame].populate(msg[1])
+            self.frames[TreeFrame].populate(msg[1], elapsed=msg[2])
             self.show_frame(TreeFrame)
 
         elif kind == 'build_error':
@@ -228,6 +229,7 @@ class CoursesFrame(ttk.Frame):
         threading.Thread(target=self._build_worker, args=(url,), daemon=True).start()
 
     def _build_worker(self, course_url):
+        inicio = time.perf_counter()
         try:
             temas = self.app.scraper.list_topics(course_url)
             topic_nodes = []
@@ -238,7 +240,7 @@ class CoursesFrame(ttk.Frame):
                     progress_cb=lambda m: self.app.msg_queue.put(('status', m))
                 )
                 topic_nodes.append(nodo)
-            self.app.msg_queue.put(('tree_ready', topic_nodes))
+            self.app.msg_queue.put(('tree_ready', topic_nodes, time.perf_counter() - inicio))
         except Exception as e:
             self.app.msg_queue.put(('build_error', str(e)))
 
@@ -296,7 +298,7 @@ class TreeFrame(ttk.Frame):
         self.log_text.pack(fill='both', expand=True)
 
     # -------------------------- construcción del árbol ------------------
-    def populate(self, topic_nodes):
+    def populate(self, topic_nodes, elapsed=None):
         self.tree.delete(*self.tree.get_children())
         self.node_meta = self.app.node_meta = {}
         self.checked = self.app.checked = {}
@@ -307,7 +309,8 @@ class TreeFrame(ttk.Frame):
             self._insert_node('', nodo)
             total_pdfs += self._count_files(nodo)
 
-        self.log(f"Árbol cargado. {total_pdfs} archivo(s) PDF encontrados.")
+        tiempo = f" en {elapsed:.1f} s" if elapsed is not None else ""
+        self.log(f"Árbol cargado{tiempo}. {total_pdfs} archivo(s) PDF encontrados.")
         if total_pdfs == 0:
             self.log("No se ha encontrado ningún PDF en esta asignatura.")
 

@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """
 egela_scraper.py
 -----------------
@@ -14,6 +14,8 @@ import os
 import re
 import bs4
 import requests
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from urllib.parse import urljoin
 from bs4 import BeautifulSoup
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
@@ -49,6 +51,7 @@ class EgelaScraper:
 
     BASE_URL = "https://egela.ehu.eus/"
     PROFILE_URL = BASE_URL + "user/profile.php"
+    MAX_WORKERS = 8  # peticiones simultáneas al comprobar archivos
 
     def __init__(self, debug=False):
         # Session: reutiliza la conexión TLS y gestiona las cookies sola.
@@ -57,7 +60,8 @@ class EgelaScraper:
         retry = Retry(total=4, connect=4, read=3, backoff_factor=1.5,
                       status_forcelist=(429, 500, 502, 503, 504),
                       allowed_methods=frozenset(['GET']))
-        adapter = HTTPAdapter(max_retries=retry, pool_connections=2, pool_maxsize=2)
+        adapter = HTTPAdapter(max_retries=retry, pool_connections=2,
+                              pool_maxsize=self.MAX_WORKERS)
         self.session.mount('https://', adapter)
         self.session.mount('http://', adapter)
         self.logged_in = False
@@ -206,138 +210,161 @@ class EgelaScraper:
         return nodo
 
     def _recorrer_recursos(self, soup, nodo_padre, allowed_ext, progress_cb):
+        # 1) Leer los recursos de la página, conservando el orden original
+        entradas = []
         for enlace in soup.find_all('a', href=True, attrs={'class': 'aalink stretched-link'}):
             span = enlace.find('span')
             if not span:
                 continue
-            texto = span.text
-            partes = texto.split(sep="  ")
+            partes = span.text.split(sep="  ")
             nombre_recurso = partes[0].strip()
             tipo_recurso = partes[-1].strip()
-            url_recurso = enlace['href']
-
             if "Archivo" in tipo_recurso:
-                if progress_cb:
-                    progress_cb(f"Comprobando: {nombre_recurso}")
-                try:
-                    nombre_real = self._resolve_filename(url_recurso)
-                except requests.RequestException as e:
-                    # Un fallo de red en un fichero no debe abortar toda la asignatura
-                    if progress_cb:
-                        progress_cb(f"No se pudo comprobar '{nombre_recurso}': {type(e).__name__}")
-                    continue
+                entradas.append({'kind': 'file', 'nombre': nombre_recurso, 'url': enlace['href']})
+            elif "Carpeta" in tipo_recurso:
+                entradas.append({'kind': 'folder', 'nombre': nombre_recurso, 'url': enlace['href']})
+
+        # 2) Resolver los nombres reales de todos los archivos EN PARALELO
+        nombres = self._resolve_many([e for e in entradas if e['kind'] == 'file'], progress_cb)
+
+        # 3) Construir los nodos en el orden original
+        for e in entradas:
+            if e['kind'] == 'file':
+                nombre_real = nombres.get(e['url'])
                 if nombre_real and nombre_real.lower().endswith(tuple(allowed_ext)):
                     nodo_padre['children'].append({
                         'type': 'file',
                         'name': nombre_real,
-                        'url': url_recurso,
+                        'url': e['url'],
                     })
-
-            elif "Carpeta" in tipo_recurso:
+            else:
                 if progress_cb:
-                    progress_cb(f"Explorando carpeta: {nombre_recurso}")
-                subnodo = {'type': 'folder', 'name': nombre_recurso, 'children': []}
-                res_sub = self._get(url_recurso)
+                    progress_cb(f"Explorando carpeta: {e['nombre']}")
+                subnodo = {'type': 'folder', 'name': e['nombre'], 'children': []}
+                try:
+                    res_sub = self._get(e['url'])
+                except requests.RequestException as ex:
+                    if progress_cb:
+                        progress_cb(f"No se pudo abrir la carpeta '{e['nombre']}': {type(ex).__name__}")
+                    continue
                 soup_sub = bs4.BeautifulSoup(res_sub.text, 'html.parser')
                 self._recorrer_recursos(soup_sub, subnodo, allowed_ext, progress_cb)
                 # Solo añadimos la carpeta si contiene algo relevante
                 if subnodo['children']:
                     nodo_padre['children'].append(subnodo)
 
-    def _resolve_filename(self, url, max_redirects=10):
-        """Sigue las redirecciones del recurso Moodle y devuelve el nombre real
-        del fichero SIN descargar su contenido (cierra la conexión en cuanto
-        tiene las cabeceras)."""
+    def _resolve_many(self, archivos, progress_cb):
+        """Resuelve el nombre real de varios recursos en paralelo.
+        Devuelve {url: nombre_real | None}. Un fallo de red en un archivo
+        no afecta al resto."""
+        resultados = {}
+        if not archivos:
+            return resultados
+
+        def tarea(entrada):
+            try:
+                return entrada, self._resolve_filename(entrada['url']), None
+            except requests.RequestException as ex:
+                return entrada, None, ex
+
+        with ThreadPoolExecutor(max_workers=self.MAX_WORKERS) as pool:
+            futuros = [pool.submit(tarea, e) for e in archivos]
+            for futuro in as_completed(futuros):
+                entrada, nombre, error = futuro.result()
+                resultados[entrada['url']] = nombre
+                if progress_cb:
+                    if error:
+                        progress_cb(f"No se pudo comprobar '{entrada['nombre']}': {type(error).__name__}")
+                    else:
+                        progress_cb(f"Comprobado: {entrada['nombre']}")
+        return resultados
+
+    # ------------------------------------------------------------------ #
+    # Utilidades compartidas por la comprobación y la descarga
+    # ------------------------------------------------------------------ #
+    SESION_EXPIRADA = "Sesión expirada. Vuelve a iniciar sesión."
+
+    def _open_resource(self, url, max_redirects=10):
+        """Sigue las redirecciones de un recurso Moodle hasta obtener un 200.
+        Devuelve (respuesta_abierta_en_stream, None) o (None, mensaje_error).
+        El llamador debe cerrar la respuesta."""
         uri_actual = url
         for _ in range(max_redirects):
             res = self.session.get(uri_actual, allow_redirects=False,
                                    stream=True, timeout=TIMEOUT)
-
-            if res.status_code in (301, 302, 303):
-                uri_actual = res.headers.get('Location')
+            if res.status_code in (301, 302, 303, 307, 308):
+                destino = res.headers.get('Location')
                 res.close()
-                if not uri_actual or "login/index.php" in uri_actual:
-                    return None
+                if not destino:
+                    return None, "Redirección sin destino."
+                uri_actual = urljoin(uri_actual, destino)
+                if "login/index.php" in uri_actual:
+                    return None, self.SESION_EXPIRADA
                 continue
-
             if res.status_code == 200:
-                cd = res.headers.get('Content-Disposition')
-                nombre_real = None
-                if cd and "filename=" in cd:
-                    m = re.findall('filename="?(.+?)"?$', cd)
-                    if m:
-                        nombre_real = m[0]
-                        try:
-                            nombre_real = nombre_real.encode('latin1').decode('utf-8')
-                        except Exception:
-                            pass
-                res.close()
-                return nombre_real
-
+                return res, None
+            codigo = res.status_code
             res.close()
+            return None, f"Error HTTP {codigo}"
+        return None, "Demasiadas redirecciones."
+
+    @staticmethod
+    def _filename_from_headers(res):
+        """Nombre de fichero indicado en Content-Disposition, o None."""
+        cd = res.headers.get('Content-Disposition')
+        if not cd or "filename=" not in cd:
             return None
-        return None
+        m = re.findall('filename="?(.+?)"?$', cd)
+        if not m:
+            return None
+        nombre = m[0]
+        try:
+            nombre = nombre.encode('latin1').decode('utf-8')
+        except Exception:
+            pass
+        return nombre
+
+    def _resolve_filename(self, url):
+        """Devuelve el nombre real del fichero SIN descargar su contenido
+        (cierra la conexión en cuanto tiene las cabeceras)."""
+        res, _error = self._open_resource(url)
+        if res is None:
+            return None
+        try:
+            return self._filename_from_headers(res)
+        finally:
+            res.close()
 
     # ------------------------------------------------------------------ #
     # Descarga de un fichero concreto
     # ------------------------------------------------------------------ #
-    def download_file(self, url, dest_dir, filename_hint=None,
-                       allowed_ext=('.pdf',), max_redirects=10):
+    def download_file(self, url, dest_dir, filename_hint=None, allowed_ext=('.pdf',)):
         """Descarga un único recurso Moodle a dest_dir.
         Devuelve (ok: bool, mensaje_o_ruta: str)."""
-        os.makedirs(dest_dir, exist_ok=True)
-        uri_actual = url
+        res, error = self._open_resource(url)
+        if res is None:
+            return False, error
 
-        for _ in range(max_redirects):
-            res = self.session.get(uri_actual, allow_redirects=False,
-                                   stream=True, timeout=TIMEOUT)
+        try:
+            nombre_real = self._filename_from_headers(res) or filename_hint
+            if not nombre_real:
+                return False, "No se pudo determinar el nombre del fichero."
 
-            if res.status_code in (301, 302, 303):
-                uri_actual = res.headers.get('Location')
-                res.close()
-                if not uri_actual or "login/index.php" in uri_actual:
-                    return False, "Sesión expirada. Vuelve a iniciar sesión."
-                continue
+            nombre_real = sanitize_filename(nombre_real)
+            if allowed_ext and not nombre_real.lower().endswith(tuple(allowed_ext)):
+                return False, f"Extensión no permitida: {nombre_real}"
 
-            if res.status_code == 200:
-                cd = res.headers.get('Content-Disposition')
-                nombre_real = filename_hint
-                if cd and "filename=" in cd:
-                    m = re.findall('filename="?(.+?)"?$', cd)
-                    if m:
-                        nombre_real = m[0]
-                        try:
-                            nombre_real = nombre_real.encode('latin1').decode('utf-8')
-                        except Exception:
-                            pass
+            os.makedirs(dest_dir, exist_ok=True)
+            path = os.path.join(dest_dir, nombre_real)
+            # Defensa extra: la ruta final debe quedar dentro de dest_dir
+            if os.path.commonpath([os.path.abspath(dest_dir),
+                                   os.path.abspath(path)]) != os.path.abspath(dest_dir):
+                return False, "Ruta de destino no permitida."
 
-                if not nombre_real:
-                    res.close()
-                    return False, "No se pudo determinar el nombre del fichero."
-
-                if allowed_ext and not nombre_real.lower().endswith(tuple(allowed_ext)):
-                    res.close()
-                    return False, f"Extensión no permitida: {nombre_real}"
-
-                nombre_real = sanitize_filename(nombre_real)
-                if allowed_ext and not nombre_real.lower().endswith(tuple(allowed_ext)):
-                    res.close()
-                    return False, f"Nombre de fichero no válido: {nombre_real}"
-
-                path = os.path.join(dest_dir, nombre_real)
-                # Defensa extra: la ruta final debe quedar dentro de dest_dir
-                if os.path.commonpath([os.path.abspath(dest_dir),
-                                       os.path.abspath(path)]) != os.path.abspath(dest_dir):
-                    res.close()
-                    return False, "Ruta de destino no permitida."
-                with open(path, 'wb') as f:
-                    for chunk in res.iter_content(chunk_size=8192):
-                        if chunk:
-                            f.write(chunk)
-                res.close()
-                return True, path
-
+            with open(path, 'wb') as f:
+                for chunk in res.iter_content(chunk_size=8192):
+                    if chunk:
+                        f.write(chunk)
+            return True, path
+        finally:
             res.close()
-            return False, f"Error HTTP {res.status_code}"
-
-        return False, "Demasiadas redirecciones."
