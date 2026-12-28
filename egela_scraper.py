@@ -373,10 +373,20 @@ class EgelaScraper:
                                    os.path.abspath(path)]) != os.path.abspath(dest_dir):
                 return False, "Ruta de destino no permitida."
 
-            with open(path, 'wb') as f:
-                for chunk in res.iter_content(chunk_size=8192):
-                    if chunk:
-                        f.write(chunk)
+            # Se escribe en un .part y se renombra al terminar: si la descarga
+            # se interrumpe nunca queda un PDF corrupto con el nombre final
+            # (que luego se daría por "ya descargado").
+            parcial = path + ".part"
+            try:
+                with open(parcial, 'wb') as f:
+                    for chunk in res.iter_content(chunk_size=8192):
+                        if chunk:
+                            f.write(chunk)
+                os.replace(parcial, path)
+            except BaseException:
+                if os.path.exists(parcial):
+                    os.remove(parcial)
+                raise
             return True, path
         finally:
             res.close()

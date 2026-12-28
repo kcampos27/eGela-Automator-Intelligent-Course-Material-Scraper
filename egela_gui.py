@@ -21,6 +21,7 @@ import queue
 import threading
 import time
 import tkinter as tk
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from tkinter import ttk, messagebox, filedialog
 
 from egela_scraper import EgelaScraper, LoginError, sanitize_filename
@@ -107,8 +108,7 @@ class App(tk.Tk):
             self.frames[TreeFrame].progress.config(value=msg[1])
 
         elif kind == 'download_done':
-            ok, total = msg[1], msg[2]
-            self.frames[TreeFrame].download_finished(ok, total)
+            self.frames[TreeFrame].download_finished(msg[1], msg[2], msg[3])
 
 
 # ========================================================================
@@ -249,6 +249,8 @@ class CoursesFrame(ttk.Frame):
 # Pantalla 3: Árbol de carpetas/archivos con checkboxes + descarga
 # ========================================================================
 class TreeFrame(ttk.Frame):
+    MAX_DOWNLOAD_WORKERS = 3  # descargas simultáneas (<= EgelaScraper.MAX_WORKERS)
+
     def __init__(self, parent, app):
         super().__init__(parent)
         self.app = app
@@ -409,35 +411,67 @@ class TreeFrame(ttk.Frame):
             messagebox.showinfo("Nada seleccionado", "Marca al menos un archivo PDF para descargar.")
             return
 
+        # La ruta relativa se calcula aquí (hilo de la interfaz): el Treeview
+        # no debe consultarse desde los hilos de trabajo.
+        seleccionados = [(nodo, self._rel_dir_for(iid)) for iid, nodo in seleccionados]
         self.download_btn.config(state='disabled')
         threading.Thread(target=self._download_worker, args=(seleccionados,), daemon=True).start()
+
+    def _download_one(self, nodo, dest_dir):
+        """Descarga un archivo (se ejecuta en un hilo del pool).
+        Devuelve (nodo, estado, mensaje) con estado 'ok' | 'skip' | 'error'."""
+        ruta = os.path.join(dest_dir, sanitize_filename(nodo['name']))
+        if os.path.exists(ruta):
+            return nodo, 'skip', ruta
+        try:
+            ok, msg = self.app.scraper.download_file(nodo['url'], dest_dir,
+                                                     filename_hint=nodo['name'])
+        except Exception as e:
+            return nodo, 'error', f"{type(e).__name__}: {e}"
+        return nodo, ('ok' if ok else 'error'), msg
 
     def _download_worker(self, seleccionados):
         total = len(seleccionados)
         self.app.msg_queue.put(('progress_max', total))
-        ok_count = 0
+        ok_count = skip_count = hechos = 0
 
-        for i, (iid, nodo) in enumerate(seleccionados, start=1):
-            rel_dir = self._rel_dir_for(iid)
+        # Dos archivos distintos podrían mapear a la misma ruta: se descarga uno solo
+        tareas, vistas = [], set()
+        for nodo, rel_dir in seleccionados:
             dest_dir = os.path.join(self.app.dest_dir, rel_dir)
-            self.app.msg_queue.put(('log', f"Descargando: {nodo['name']}"))
-            try:
-                ok, msg = self.app.scraper.download_file(nodo['url'], dest_dir, filename_hint=nodo['name'])
-            except Exception as e:
-                ok, msg = False, f"{type(e).__name__}: {e}"
-            if ok:
-                ok_count += 1
-                self.app.msg_queue.put(('log', f"   ✔ Guardado en: {msg}"))
-            else:
-                self.app.msg_queue.put(('log', f"   ✘ Error: {msg}"))
-            self.app.msg_queue.put(('progress', i))
+            ruta = os.path.join(dest_dir, sanitize_filename(nodo['name']))
+            if ruta in vistas:
+                hechos += 1
+                skip_count += 1
+                self.app.msg_queue.put(('log', f"⏭ Duplicado en la selección, se omite: {nodo['name']}"))
+                self.app.msg_queue.put(('progress', hechos))
+                continue
+            vistas.add(ruta)
+            tareas.append((nodo, dest_dir))
 
-        self.app.msg_queue.put(('download_done', ok_count, total))
+        with ThreadPoolExecutor(max_workers=self.MAX_DOWNLOAD_WORKERS) as pool:
+            futuros = [pool.submit(self._download_one, n, d) for n, d in tareas]
+            for futuro in as_completed(futuros):
+                nodo, estado, msg = futuro.result()
+                hechos += 1
+                if estado == 'ok':
+                    ok_count += 1
+                    self.app.msg_queue.put(('log', f"✔ {nodo['name']} → {msg}"))
+                elif estado == 'skip':
+                    skip_count += 1
+                    self.app.msg_queue.put(('log', f"⏭ Ya existe, se omite: {msg}"))
+                else:
+                    self.app.msg_queue.put(('log', f"✘ {nodo['name']}: {msg}"))
+                self.app.msg_queue.put(('progress', hechos))
 
-    def download_finished(self, ok, total):
+        self.app.msg_queue.put(('download_done', ok_count, skip_count, total))
+
+    def download_finished(self, ok, skipped, total):
         self.download_btn.config(state='normal')
-        self.log(f"Descarga finalizada: {ok}/{total} archivo(s) correctos.")
-        messagebox.showinfo("Descarga completada", f"{ok} de {total} archivo(s) descargados correctamente.")
+        fallos = total - ok - skipped
+        resumen = f"{ok} descargado(s), {skipped} ya existente(s), {fallos} con error (de {total})."
+        self.log(f"Descarga finalizada: {resumen}")
+        messagebox.showinfo("Descarga completada", resumen)
 
     # -------------------------- registro / log -----------------------------
     def log(self, texto):

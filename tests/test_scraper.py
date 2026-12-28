@@ -253,6 +253,19 @@ def test_download_rechaza_extension_no_permitida(scraper, tmp_path):
     assert list(tmp_path.iterdir()) == []
 
 
+def test_download_no_deja_pdf_corrupto_si_se_interrumpe(scraper, tmp_path):
+    class Cortada(FakeResponse):
+        def iter_content(self, chunk_size=8192):
+            yield b"%PDF-parcial"
+            raise requests.ConnectionError("corte")
+
+    scraper.session.get = lambda url, **kw: Cortada(
+        200, {'Content-Disposition': 'attachment; filename="a.pdf"'})
+    with pytest.raises(requests.ConnectionError):
+        scraper.download_file("https://egela.ehu.eus/x", str(tmp_path))
+    assert list(tmp_path.iterdir()) == []  # ni a.pdf ni a.pdf.part
+
+
 def test_download_sesion_caducada(scraper, tmp_path):
     scraper.session.get = lambda url, **kw: FakeResponse(
         302, {'Location': 'https://egela.ehu.eus/login/index.php'})
