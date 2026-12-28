@@ -17,6 +17,25 @@ import requests
 from bs4 import BeautifulSoup
 
 
+_INVALID_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_RESERVED_NAMES = {'CON', 'PRN', 'AUX', 'NUL',
+                   *(f'COM{i}' for i in range(1, 10)),
+                   *(f'LPT{i}' for i in range(1, 10))}
+
+
+def sanitize_filename(nombre, default="sin_nombre"):
+    """Devuelve un nombre seguro para usar como fichero o carpeta:
+    sin separadores de ruta, sin caracteres inválidos en Windows,
+    sin '..' ni nombres reservados."""
+    nombre = _INVALID_CHARS.sub('_', str(nombre or ''))
+    nombre = nombre.strip().rstrip('. ')
+    if not nombre or set(nombre) <= {'.'}:
+        return default
+    if nombre.split('.')[0].upper() in _RESERVED_NAMES:
+        nombre = '_' + nombre
+    return nombre[:200]
+
+
 class LoginError(Exception):
     """Se lanza cuando el login falla o la sesión no es válida."""
     pass
@@ -139,10 +158,7 @@ class EgelaScraper:
 
         cursos = []
         vistos = set()
-        print("Listando cursos...")
-        print(self._base_soup.text)
         for a in self._base_soup.find_all('a', class_='aalink coursename mr-2 mb-1'):
-            print('Detectado '+a.get_text(strip=True))
             nombre = a.get_text(strip=True)
             url = a['href']
             if nombre and url not in vistos:
@@ -294,7 +310,17 @@ class EgelaScraper:
                     res.close()
                     return False, f"Extensión no permitida: {nombre_real}"
 
+                nombre_real = sanitize_filename(nombre_real)
+                if allowed_ext and not nombre_real.lower().endswith(tuple(allowed_ext)):
+                    res.close()
+                    return False, f"Nombre de fichero no válido: {nombre_real}"
+
                 path = os.path.join(dest_dir, nombre_real)
+                # Defensa extra: la ruta final debe quedar dentro de dest_dir
+                if os.path.commonpath([os.path.abspath(dest_dir),
+                                       os.path.abspath(path)]) != os.path.abspath(dest_dir):
+                    res.close()
+                    return False, "Ruta de destino no permitida."
                 with open(path, 'wb') as f:
                     for chunk in res.iter_content(chunk_size=8192):
                         if chunk:

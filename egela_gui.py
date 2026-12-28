@@ -22,7 +22,7 @@ import threading
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 
-from egela_scraper import EgelaScraper, LoginError
+from egela_scraper import EgelaScraper, LoginError, sanitize_filename
 
 CHECK_UNCHECKED = "☐"
 CHECK_CHECKED = "☑"
@@ -381,7 +381,7 @@ class TreeFrame(ttk.Frame):
         partes = []
         p = self.tree.parent(iid)
         while p:
-            partes.append(self.node_meta[p]['name'])
+            partes.append(sanitize_filename(self.node_meta[p]['name']))
             p = self.tree.parent(p)
         partes.reverse()
         return os.path.join(*partes) if partes else ''

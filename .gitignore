@@ -1,6 +1,9 @@
-# Ignorar carpetas de temas de eGela
-/*/
-
-# O más genérico, ignorar todos los PDFs
+# Material descargado de eGela
 *.pdf
 *.csv
+
+# Python / entornos
+__pycache__/
+*.pyc
+.venv/
+venv/
