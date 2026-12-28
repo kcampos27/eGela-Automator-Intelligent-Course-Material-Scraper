@@ -3,6 +3,7 @@
 
 import os
 import sys
+import threading
 
 import bs4
 import pytest
@@ -10,7 +11,7 @@ import requests
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from egela_scraper import EgelaScraper, sanitize_filename  # noqa: E402
+from egela_scraper import EgelaScraper, OperationCancelled, sanitize_filename  # noqa: E402
 
 
 # ---------------------------------------------------------------------- #
@@ -264,6 +265,62 @@ def test_download_no_deja_pdf_corrupto_si_se_interrumpe(scraper, tmp_path):
     with pytest.raises(requests.ConnectionError):
         scraper.download_file("https://egela.ehu.eus/x", str(tmp_path))
     assert list(tmp_path.iterdir()) == []  # ni a.pdf ni a.pdf.part
+
+
+def test_download_cancelado_a_mitad_borra_el_parcial(scraper, tmp_path):
+    cancel = threading.Event()
+
+    class Lenta(FakeResponse):
+        def iter_content(self, chunk_size=8192):
+            yield b"%PDF-uno"
+            cancel.set()  # el usuario cancela tras el primer bloque
+            yield b"%PDF-dos"
+
+    scraper.session.get = lambda url, **kw: Lenta(
+        200, {'Content-Disposition': 'attachment; filename="a.pdf"'})
+    ok, msg = scraper.download_file("https://egela.ehu.eus/x", str(tmp_path), cancel=cancel)
+    assert not ok and msg == "Cancelado."
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_download_ya_cancelado_no_hace_peticiones(scraper, tmp_path):
+    cancel = threading.Event()
+    cancel.set()
+
+    def no_deberia_llamarse(url, **kw):
+        raise AssertionError("no debe haber peticiones")
+
+    scraper.session.get = no_deberia_llamarse
+    ok, msg = scraper.download_file("https://egela.ehu.eus/x", str(tmp_path), cancel=cancel)
+    assert not ok and msg == "Cancelado."
+
+
+def test_recorrer_cancelado_lanza_operation_cancelled(scraper):
+    cancel = threading.Event()
+    cancel.set()
+    scraper._resolve_filename = lambda url: "a.pdf"
+    with pytest.raises(OperationCancelled):
+        scraper._recorrer_recursos(parse(item('resource', 'A', 'File')),
+                                   {'children': []}, ('.pdf',), None, cancel)
+
+
+def test_cancelar_a_mitad_no_resuelve_los_archivos_pendientes(scraper):
+    cancel = threading.Event()
+    resueltos = []
+
+    def resolver(url):
+        resueltos.append(url)
+        cancel.set()  # se cancela al resolver el primero
+        return "a.pdf"
+
+    scraper.MAX_WORKERS = 1
+    scraper._resolve_filename = resolver
+    html = ''.join(item('resource', f'N{i}', 'File',
+                        f"https://egela.ehu.eus/mod/resource/view.php?id={i}")
+                   for i in range(10))
+    with pytest.raises(OperationCancelled):
+        scraper._recorrer_recursos(parse(html), {'children': []}, ('.pdf',), None, cancel)
+    assert len(resueltos) < 10
 
 
 def test_download_sesion_caducada(scraper, tmp_path):

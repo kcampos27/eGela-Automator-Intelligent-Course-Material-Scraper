@@ -43,6 +43,15 @@ def sanitize_filename(nombre, default="sin_nombre"):
     return nombre[:200]
 
 
+class OperationCancelled(Exception):
+    """Se lanza cuando el usuario cancela una operación larga."""
+
+
+def _check_cancel(cancel):
+    if cancel is not None and cancel.is_set():
+        raise OperationCancelled()
+
+
 class LoginError(Exception):
     """Se lanza cuando el login falla o la sesión no es válida."""
     pass
@@ -195,7 +204,8 @@ class EgelaScraper:
     # ------------------------------------------------------------------ #
     # Construcción del árbol de recursos (carpetas + archivos PDF)
     # ------------------------------------------------------------------ #
-    def build_topic_tree(self, nombre_tema, url_tema, allowed_ext=('.pdf',), progress_cb=None):
+    def build_topic_tree(self, nombre_tema, url_tema, allowed_ext=('.pdf',),
+                         progress_cb=None, cancel=None):
         """
         Devuelve un nodo raíz:
             {'type': 'topic', 'name': ..., 'children': [...]}
@@ -203,14 +213,16 @@ class EgelaScraper:
             {'type': 'folder', 'name': ..., 'children': [...]}
             {'type': 'file',   'name': ..., 'url': ...}
         Solo se incluyen archivos cuya extensión resuelta esté en allowed_ext.
+        'cancel' es un threading.Event; si se activa se lanza OperationCancelled.
         """
+        _check_cancel(cancel)
         res = self._get(url_tema)
         soup = bs4.BeautifulSoup(res.text, 'html.parser')
         nodo = {'type': 'topic', 'name': nombre_tema, 'children': []}
-        self._recorrer_recursos(soup, nodo, allowed_ext, progress_cb)
+        self._recorrer_recursos(soup, nodo, allowed_ext, progress_cb, cancel)
         return nodo
 
-    def _recorrer_recursos(self, soup, nodo_padre, allowed_ext, progress_cb):
+    def _recorrer_recursos(self, soup, nodo_padre, allowed_ext, progress_cb, cancel=None):
         # 1) Leer los recursos de la página, conservando el orden original
         entradas = []
         for enlace in soup.find_all('a', href=True, attrs={'class': 'aalink stretched-link'}):
@@ -225,7 +237,8 @@ class EgelaScraper:
                              'url': enlace['href']})
 
         # 2) Resolver los nombres reales de todos los archivos EN PARALELO
-        nombres = self._resolve_many([e for e in entradas if e['kind'] == 'file'], progress_cb)
+        nombres = self._resolve_many([e for e in entradas if e['kind'] == 'file'],
+                                     progress_cb, cancel)
 
         # 3) Construir los nodos en el orden original
         for e in entradas:
@@ -238,6 +251,7 @@ class EgelaScraper:
                         'url': e['url'],
                     })
             else:
+                _check_cancel(cancel)
                 if progress_cb:
                     progress_cb(f"Explorando carpeta: {e['nombre']}")
                 subnodo = {'type': 'folder', 'name': e['nombre'], 'children': []}
@@ -248,7 +262,7 @@ class EgelaScraper:
                         progress_cb(f"No se pudo abrir la carpeta '{e['nombre']}': {type(ex).__name__}")
                     continue
                 soup_sub = bs4.BeautifulSoup(res_sub.text, 'html.parser')
-                self._recorrer_recursos(soup_sub, subnodo, allowed_ext, progress_cb)
+                self._recorrer_recursos(soup_sub, subnodo, allowed_ext, progress_cb, cancel)
                 # Solo añadimos la carpeta si contiene algo relevante
                 if subnodo['children']:
                     nodo_padre['children'].append(subnodo)
@@ -265,7 +279,7 @@ class EgelaScraper:
         nombre = copia.get_text(' ', strip=True)
         return re.sub(r'\s+', ' ', nombre) or "sin_nombre"
 
-    def _resolve_many(self, archivos, progress_cb):
+    def _resolve_many(self, archivos, progress_cb, cancel=None):
         """Resuelve el nombre real de varios recursos en paralelo.
         Devuelve {url: nombre_real | None}. Un fallo de red en un archivo
         no afecta al resto."""
@@ -274,6 +288,8 @@ class EgelaScraper:
             return resultados
 
         def tarea(entrada):
+            if cancel is not None and cancel.is_set():
+                return entrada, None, None  # no se hace la petición
             try:
                 return entrada, self._resolve_filename(entrada['url']), None
             except requests.RequestException as ex:
@@ -289,6 +305,7 @@ class EgelaScraper:
                         progress_cb(f"No se pudo comprobar '{entrada['nombre']}': {type(error).__name__}")
                     else:
                         progress_cb(f"Comprobado: {entrada['nombre']}")
+        _check_cancel(cancel)
         return resultados
 
     # ------------------------------------------------------------------ #
@@ -350,9 +367,14 @@ class EgelaScraper:
     # ------------------------------------------------------------------ #
     # Descarga de un fichero concreto
     # ------------------------------------------------------------------ #
-    def download_file(self, url, dest_dir, filename_hint=None, allowed_ext=('.pdf',)):
+    def download_file(self, url, dest_dir, filename_hint=None, allowed_ext=('.pdf',),
+                      cancel=None):
         """Descarga un único recurso Moodle a dest_dir.
-        Devuelve (ok: bool, mensaje_o_ruta: str)."""
+        Devuelve (ok: bool, mensaje_o_ruta: str).
+        Si 'cancel' se activa durante la descarga se borra el parcial y
+        se devuelve (False, "Cancelado.")."""
+        if cancel is not None and cancel.is_set():
+            return False, "Cancelado."
         res, error = self._open_resource(url)
         if res is None:
             return False, error
@@ -380,12 +402,15 @@ class EgelaScraper:
             try:
                 with open(parcial, 'wb') as f:
                     for chunk in res.iter_content(chunk_size=8192):
+                        _check_cancel(cancel)
                         if chunk:
                             f.write(chunk)
                 os.replace(parcial, path)
-            except BaseException:
+            except BaseException as e:
                 if os.path.exists(parcial):
                     os.remove(parcial)
+                if isinstance(e, OperationCancelled):
+                    return False, "Cancelado."
                 raise
             return True, path
         finally:

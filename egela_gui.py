@@ -24,7 +24,7 @@ import tkinter as tk
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from tkinter import ttk, messagebox, filedialog
 
-from egela_scraper import EgelaScraper, LoginError, sanitize_filename
+from egela_scraper import EgelaScraper, LoginError, OperationCancelled, sanitize_filename
 
 CHECK_UNCHECKED = "☐"
 CHECK_CHECKED = "☑"
@@ -94,6 +94,10 @@ class App(tk.Tk):
             self.frames[TreeFrame].populate(msg[1], elapsed=msg[2])
             self.show_frame(TreeFrame)
 
+        elif kind == 'build_cancelled':
+            self.frames[CoursesFrame].set_loading(False)
+            self.frames[CoursesFrame].set_status("Carga cancelada.")
+
         elif kind == 'build_error':
             messagebox.showerror("Error", msg[1])
             self.frames[CoursesFrame].set_loading(False)
@@ -108,7 +112,7 @@ class App(tk.Tk):
             self.frames[TreeFrame].progress.config(value=msg[1])
 
         elif kind == 'download_done':
-            self.frames[TreeFrame].download_finished(msg[1], msg[2], msg[3])
+            self.frames[TreeFrame].download_finished(*msg[1:])
 
 
 # ========================================================================
@@ -201,6 +205,9 @@ class CoursesFrame(ttk.Frame):
         self.load_btn = ttk.Button(bottom, text="Cargar carpetas y PDFs",
                                     command=self.load_course)
         self.load_btn.pack(side='left')
+        self.cancel_btn = ttk.Button(bottom, text="Cancelar", state='disabled',
+                                      command=self.cancel_load)
+        self.cancel_btn.pack(side='left', padx=(8, 0))
         self.status_label = ttk.Label(bottom, text="")
         self.status_label.pack(side='left', padx=15)
 
@@ -217,6 +224,12 @@ class CoursesFrame(ttk.Frame):
 
     def set_loading(self, loading):
         self.load_btn.config(state='disabled' if loading else 'normal')
+        self.cancel_btn.config(state='normal' if loading else 'disabled')
+
+    def cancel_load(self):
+        self.cancel.set()
+        self.cancel_btn.config(state='disabled')
+        self.set_status("Cancelando...")
 
     def load_course(self):
         sel = self.listbox.curselection()
@@ -226,21 +239,27 @@ class CoursesFrame(ttk.Frame):
         nombre, url = self.app.courses[sel[0]]
         self.set_loading(True)
         self.set_status(f"Analizando '{nombre}'... esto puede tardar un poco.")
-        threading.Thread(target=self._build_worker, args=(url,), daemon=True).start()
+        self.cancel = threading.Event()  # un Event nuevo por operación
+        threading.Thread(target=self._build_worker, args=(url, self.cancel), daemon=True).start()
 
-    def _build_worker(self, course_url):
+    def _build_worker(self, course_url, cancel):
         inicio = time.perf_counter()
         try:
             temas = self.app.scraper.list_topics(course_url)
             topic_nodes = []
             for nombre_tema, url_tema in temas:
+                if cancel.is_set():
+                    raise OperationCancelled()
                 self.app.msg_queue.put(('status', f"Analizando tema: {nombre_tema}"))
                 nodo = self.app.scraper.build_topic_tree(
                     nombre_tema, url_tema,
-                    progress_cb=lambda m: self.app.msg_queue.put(('status', m))
+                    progress_cb=lambda m: self.app.msg_queue.put(('status', m)),
+                    cancel=cancel
                 )
                 topic_nodes.append(nodo)
             self.app.msg_queue.put(('tree_ready', topic_nodes, time.perf_counter() - inicio))
+        except OperationCancelled:
+            self.app.msg_queue.put(('build_cancelled',))
         except Exception as e:
             self.app.msg_queue.put(('build_error', str(e)))
 
@@ -290,6 +309,9 @@ class TreeFrame(ttk.Frame):
         self.download_btn = ttk.Button(bottom, text="Descargar seleccionados",
                                         command=self.start_download)
         self.download_btn.pack(side='left')
+        self.cancel_btn = ttk.Button(bottom, text="Cancelar", state='disabled',
+                                      command=self.cancel_download)
+        self.cancel_btn.pack(side='left', padx=(8, 0))
         self.progress = ttk.Progressbar(bottom, mode='determinate', length=300)
         self.progress.pack(side='left', padx=15)
 
@@ -415,25 +437,39 @@ class TreeFrame(ttk.Frame):
         # no debe consultarse desde los hilos de trabajo.
         seleccionados = [(nodo, self._rel_dir_for(iid)) for iid, nodo in seleccionados]
         self.download_btn.config(state='disabled')
-        threading.Thread(target=self._download_worker, args=(seleccionados,), daemon=True).start()
+        self.cancel_btn.config(state='normal')
+        self.cancel = threading.Event()  # un Event nuevo por operación
+        threading.Thread(target=self._download_worker, args=(seleccionados, self.cancel),
+                         daemon=True).start()
 
-    def _download_one(self, nodo, dest_dir):
+    def cancel_download(self):
+        self.cancel.set()
+        self.cancel_btn.config(state='disabled')
+        self.log("Cancelando... se terminan las descargas en curso.")
+
+    def _download_one(self, nodo, dest_dir, cancel):
         """Descarga un archivo (se ejecuta en un hilo del pool).
-        Devuelve (nodo, estado, mensaje) con estado 'ok' | 'skip' | 'error'."""
+        Devuelve (nodo, estado, mensaje) con estado
+        'ok' | 'skip' | 'error' | 'cancel'."""
+        if cancel.is_set():
+            return nodo, 'cancel', ''
         ruta = os.path.join(dest_dir, sanitize_filename(nodo['name']))
         if os.path.exists(ruta):
             return nodo, 'skip', ruta
         try:
             ok, msg = self.app.scraper.download_file(nodo['url'], dest_dir,
-                                                     filename_hint=nodo['name'])
+                                                     filename_hint=nodo['name'],
+                                                     cancel=cancel)
         except Exception as e:
             return nodo, 'error', f"{type(e).__name__}: {e}"
+        if not ok and cancel.is_set():
+            return nodo, 'cancel', ''
         return nodo, ('ok' if ok else 'error'), msg
 
-    def _download_worker(self, seleccionados):
+    def _download_worker(self, seleccionados, cancel):
         total = len(seleccionados)
         self.app.msg_queue.put(('progress_max', total))
-        ok_count = skip_count = hechos = 0
+        ok_count = skip_count = error_count = cancel_count = hechos = 0
 
         # Dos archivos distintos podrían mapear a la misma ruta: se descarga uno solo
         tareas, vistas = [], set()
@@ -450,7 +486,7 @@ class TreeFrame(ttk.Frame):
             tareas.append((nodo, dest_dir))
 
         with ThreadPoolExecutor(max_workers=self.MAX_DOWNLOAD_WORKERS) as pool:
-            futuros = [pool.submit(self._download_one, n, d) for n, d in tareas]
+            futuros = [pool.submit(self._download_one, n, d, cancel) for n, d in tareas]
             for futuro in as_completed(futuros):
                 nodo, estado, msg = futuro.result()
                 hechos += 1
@@ -460,18 +496,25 @@ class TreeFrame(ttk.Frame):
                 elif estado == 'skip':
                     skip_count += 1
                     self.app.msg_queue.put(('log', f"⏭ Ya existe, se omite: {msg}"))
+                elif estado == 'cancel':
+                    cancel_count += 1
                 else:
+                    error_count += 1
                     self.app.msg_queue.put(('log', f"✘ {nodo['name']}: {msg}"))
                 self.app.msg_queue.put(('progress', hechos))
 
-        self.app.msg_queue.put(('download_done', ok_count, skip_count, total))
+        self.app.msg_queue.put(('download_done', ok_count, skip_count, error_count, cancel_count))
 
-    def download_finished(self, ok, skipped, total):
+    def download_finished(self, ok, skipped, errores, cancelados):
         self.download_btn.config(state='normal')
-        fallos = total - ok - skipped
-        resumen = f"{ok} descargado(s), {skipped} ya existente(s), {fallos} con error (de {total})."
-        self.log(f"Descarga finalizada: {resumen}")
-        messagebox.showinfo("Descarga completada", resumen)
+        self.cancel_btn.config(state='disabled')
+        resumen = f"{ok} descargado(s), {skipped} ya existente(s), {errores} con error"
+        if cancelados:
+            resumen += f", {cancelados} cancelado(s)"
+        resumen += "."
+        titulo = "Descarga cancelada" if cancelados else "Descarga completada"
+        self.log(f"{titulo}: {resumen}")
+        messagebox.showinfo(titulo, resumen)
 
     # -------------------------- registro / log -----------------------------
     def log(self, texto):
