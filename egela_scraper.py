@@ -23,6 +23,7 @@ from urllib3.util.retry import Retry
 TIMEOUT = (20, 60)  # (conexión, lectura) en segundos
 
 
+_MOD_RE = re.compile(r'/mod/(resource|folder)/')
 _INVALID_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _RESERVED_NAMES = {'CON', 'PRN', 'AUX', 'NUL',
                    *(f'COM{i}' for i in range(1, 10)),
@@ -213,16 +214,15 @@ class EgelaScraper:
         # 1) Leer los recursos de la página, conservando el orden original
         entradas = []
         for enlace in soup.find_all('a', href=True, attrs={'class': 'aalink stretched-link'}):
-            span = enlace.find('span')
-            if not span:
+            # El tipo se deduce de la URL del m\u00f3dulo de Moodle (/mod/resource/,
+            # /mod/folder/), que NO cambia con el idioma de la interfaz.
+            m = _MOD_RE.search(enlace['href'])
+            if not m:
                 continue
-            partes = span.text.split(sep="  ")
-            nombre_recurso = partes[0].strip()
-            tipo_recurso = partes[-1].strip()
-            if "Archivo" in tipo_recurso:
-                entradas.append({'kind': 'file', 'nombre': nombre_recurso, 'url': enlace['href']})
-            elif "Carpeta" in tipo_recurso:
-                entradas.append({'kind': 'folder', 'nombre': nombre_recurso, 'url': enlace['href']})
+            kind = 'file' if m.group(1) == 'resource' else 'folder'
+            entradas.append({'kind': kind,
+                             'nombre': self._nombre_recurso(enlace),
+                             'url': enlace['href']})
 
         # 2) Resolver los nombres reales de todos los archivos EN PARALELO
         nombres = self._resolve_many([e for e in entradas if e['kind'] == 'file'], progress_cb)
@@ -252,6 +252,18 @@ class EgelaScraper:
                 # Solo añadimos la carpeta si contiene algo relevante
                 if subnodo['children']:
                     nodo_padre['children'].append(subnodo)
+
+    @staticmethod
+    def _nombre_recurso(enlace):
+        """Nombre visible del recurso, sin el texto oculto del tipo
+        ('Archivo', 'File', 'Fitxategia'...) que Moodle a\u00f1ade en un span
+        con clase 'accesshide'."""
+        span = enlace.find('span', class_='instancename') or enlace.find('span') or enlace
+        copia = bs4.BeautifulSoup(str(span), 'html.parser')
+        for oculto in copia.find_all(class_='accesshide'):
+            oculto.decompose()
+        nombre = copia.get_text(' ', strip=True)
+        return re.sub(r'\s+', ' ', nombre) or "sin_nombre"
 
     def _resolve_many(self, archivos, progress_cb):
         """Resuelve el nombre real de varios recursos en paralelo.
