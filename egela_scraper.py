@@ -32,6 +32,7 @@ class EgelaScraper:
         self.logged_in = False
         self.display_name = None
         self._profile_soup = None
+        self._base_soup = None
         self.debug = debug  # si es True, imprime cada petición/respuesta por consola
 
     # ------------------------------------------------------------------ #
@@ -118,6 +119,10 @@ class EgelaScraper:
             msg = err.get_text(strip=True) if err else "Usuario o contraseña incorrectos."
             raise LoginError(msg)
 
+        res5= self._get(self.BASE_URL)
+        soup5 = BeautifulSoup(res5.text, 'html.parser')
+        self._base_soup = soup5
+
         titulo = soup4.find('h1')
         self.display_name = titulo.get_text(strip=True) if titulo else usuario
         self._profile_soup = soup4
@@ -134,7 +139,10 @@ class EgelaScraper:
 
         cursos = []
         vistos = set()
-        for a in self._profile_soup.find_all('a', href=re.compile(r'/course/view\.php\?id=\d+')):
+        print("Listando cursos...")
+        print(self._base_soup.text)
+        for a in self._base_soup.find_all('a', class_='aalink coursename mr-2 mb-1'):
+            print('Detectado '+a.get_text(strip=True))
             nombre = a.get_text(strip=True)
             url = a['href']
             if nombre and url not in vistos:
