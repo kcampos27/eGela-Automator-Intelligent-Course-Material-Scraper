@@ -418,7 +418,10 @@ class TreeFrame(ttk.Frame):
             rel_dir = self._rel_dir_for(iid)
             dest_dir = os.path.join(self.app.dest_dir, rel_dir)
             self.app.msg_queue.put(('log', f"Descargando: {nodo['name']}"))
-            ok, msg = self.app.scraper.download_file(nodo['url'], dest_dir, filename_hint=nodo['name'])
+            try:
+                ok, msg = self.app.scraper.download_file(nodo['url'], dest_dir, filename_hint=nodo['name'])
+            except Exception as e:
+                ok, msg = False, f"{type(e).__name__}: {e}"
             if ok:
                 ok_count += 1
                 self.app.msg_queue.put(('log', f"   ✔ Guardado en: {msg}"))

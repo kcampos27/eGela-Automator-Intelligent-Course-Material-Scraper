@@ -15,6 +15,10 @@ import re
 import bs4
 import requests
 from bs4 import BeautifulSoup
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+
+TIMEOUT = (20, 60)  # (conexión, lectura) en segundos
 
 
 _INVALID_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
@@ -47,7 +51,15 @@ class EgelaScraper:
     PROFILE_URL = BASE_URL + "user/profile.php"
 
     def __init__(self, debug=False):
-        self.headers = {'Host': 'egela.ehu.eus'}
+        # Session: reutiliza la conexión TLS y gestiona las cookies sola.
+        # Abrir una conexión nueva por cada PDF saturaba/bloqueaba al servidor.
+        self.session = requests.Session()
+        retry = Retry(total=4, connect=4, read=3, backoff_factor=1.5,
+                      status_forcelist=(429, 500, 502, 503, 504),
+                      allowed_methods=frozenset(['GET']))
+        adapter = HTTPAdapter(max_retries=retry, pool_connections=2, pool_maxsize=2)
+        self.session.mount('https://', adapter)
+        self.session.mount('http://', adapter)
         self.logged_in = False
         self.display_name = None
         self._profile_soup = None
@@ -69,22 +81,15 @@ class EgelaScraper:
         if 'Set-Cookie' in respuesta.headers:
             print(f"Set-Cookie: {respuesta.headers['Set-Cookie']}")
 
-    def _update_cookie(self, response):
-        set_cookie = response.headers.get('Set-Cookie')
-        if set_cookie:
-            partes = [c for c in set_cookie.split(';') if 'MoodleSessionegela' in c]
-            if partes:
-                self.headers['Cookie'] = partes[0].strip()
-
     def _get(self, url, **kwargs):
-        res = requests.get(url, headers=self.headers, allow_redirects=False, **kwargs)
-        self._update_cookie(res)
+        kwargs.setdefault('timeout', TIMEOUT)
+        res = self.session.get(url, allow_redirects=False, **kwargs)
         self._log('GET', url, None, res)
         return res
 
     def _post(self, url, data, **kwargs):
-        res = requests.post(url, headers=self.headers, data=data, allow_redirects=False, **kwargs)
-        self._update_cookie(res)
+        kwargs.setdefault('timeout', TIMEOUT)
+        res = self.session.post(url, data=data, allow_redirects=False, **kwargs)
         self._log('POST', url, data, res)
         return res
 
@@ -214,7 +219,13 @@ class EgelaScraper:
             if "Archivo" in tipo_recurso:
                 if progress_cb:
                     progress_cb(f"Comprobando: {nombre_recurso}")
-                nombre_real = self._resolve_filename(url_recurso)
+                try:
+                    nombre_real = self._resolve_filename(url_recurso)
+                except requests.RequestException as e:
+                    # Un fallo de red en un fichero no debe abortar toda la asignatura
+                    if progress_cb:
+                        progress_cb(f"No se pudo comprobar '{nombre_recurso}': {type(e).__name__}")
+                    continue
                 if nombre_real and nombre_real.lower().endswith(tuple(allowed_ext)):
                     nodo_padre['children'].append({
                         'type': 'file',
@@ -239,9 +250,8 @@ class EgelaScraper:
         tiene las cabeceras)."""
         uri_actual = url
         for _ in range(max_redirects):
-            res = requests.get(uri_actual, headers=self.headers,
-                                allow_redirects=False, stream=True, timeout=15)
-            self._update_cookie(res)
+            res = self.session.get(uri_actual, allow_redirects=False,
+                                   stream=True, timeout=TIMEOUT)
 
             if res.status_code in (301, 302, 303):
                 uri_actual = res.headers.get('Location')
@@ -279,9 +289,8 @@ class EgelaScraper:
         uri_actual = url
 
         for _ in range(max_redirects):
-            res = requests.get(uri_actual, headers=self.headers,
-                                allow_redirects=False, stream=True, timeout=30)
-            self._update_cookie(res)
+            res = self.session.get(uri_actual, allow_redirects=False,
+                                   stream=True, timeout=TIMEOUT)
 
             if res.status_code in (301, 302, 303):
                 uri_actual = res.headers.get('Location')
